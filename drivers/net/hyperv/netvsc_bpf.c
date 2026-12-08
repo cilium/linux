@@ -121,20 +121,16 @@ struct bpf_prog *netvsc_xdp_get(struct netvsc_device *nvdev)
 	return rtnl_dereference(nvdev->chan_table[0].bpf_prog);
 }
 
-int netvsc_xdp_set(struct net_device *dev, struct bpf_prog *prog,
-		   struct netlink_ext_ack *extack,
-		   struct netvsc_device *nvdev)
+static int netvsc_xdp_validate(struct net_device *dev, struct bpf_prog *prog,
+			       struct netlink_ext_ack *extack)
 {
-	struct bpf_prog *old_prog;
-	int buf_max, i;
+	int buf_max;
 
-	old_prog = netvsc_xdp_get(nvdev);
-
-	if (!old_prog && !prog)
+	if (!prog)
 		return 0;
 
 	buf_max = NETVSC_XDP_HDRM + netvsc_xdp_fraglen(dev->mtu + ETH_HLEN);
-	if (prog && buf_max > PAGE_SIZE) {
+	if (buf_max > PAGE_SIZE) {
 		netdev_err(dev, "XDP: mtu:%u too large, buf_max:%u\n",
 			   dev->mtu, buf_max);
 		NL_SET_ERR_MSG_MOD(extack, "XDP: mtu too large");
@@ -142,12 +138,20 @@ int netvsc_xdp_set(struct net_device *dev, struct bpf_prog *prog,
 		return -EOPNOTSUPP;
 	}
 
-	if (prog && (dev->features & NETIF_F_LRO)) {
+	if (dev->features & NETIF_F_LRO) {
 		netdev_err(dev, "XDP: not support LRO\n");
 		NL_SET_ERR_MSG_MOD(extack, "XDP: not support LRO");
 
 		return -EOPNOTSUPP;
 	}
+	return 0;
+}
+
+static void netvsc_xdp_install(struct netvsc_device *nvdev,
+			       struct bpf_prog *prog)
+{
+	struct bpf_prog *old_prog = netvsc_xdp_get(nvdev);
+	int i;
 
 	if (prog)
 		bpf_prog_add(prog, nvdev->num_chn - 1);
@@ -158,7 +162,17 @@ int netvsc_xdp_set(struct net_device *dev, struct bpf_prog *prog,
 	if (old_prog)
 		for (i = 0; i < nvdev->num_chn; i++)
 			bpf_prog_put(old_prog);
+}
 
+int netvsc_xdp_set(struct net_device *dev, struct bpf_prog *prog,
+		   struct netlink_ext_ack *extack, struct netvsc_device *nvdev)
+{
+	int ret;
+
+	ret = netvsc_xdp_validate(dev, prog, extack);
+	if (ret)
+		return ret;
+	netvsc_xdp_install(nvdev, prog);
 	return 0;
 }
 
@@ -199,31 +213,22 @@ int netvsc_bpf(struct net_device *dev, struct netdev_bpf *bpf)
 	struct netlink_ext_ack *extack = bpf->extack;
 	int ret;
 
-	if (!nvdev || nvdev->destroy) {
+	if (!nvdev || nvdev->destroy)
 		return -ENODEV;
-	}
-
-	switch (bpf->command) {
-	case XDP_SETUP_PROG:
-		ret = netvsc_xdp_set(dev, bpf->prog, extack, nvdev);
-
-		if (ret)
-			return ret;
-
-		ret = netvsc_vf_setxdp(vf_netdev, bpf->prog);
-
-		if (ret) {
-			netdev_err(dev, "vf_setxdp failed:%d\n", ret);
-			NL_SET_ERR_MSG_MOD(extack, "vf_setxdp failed");
-
-			netvsc_xdp_set(dev, NULL, extack, nvdev);
-		}
-
-		return ret;
-
-	default:
+	if (bpf->command != XDP_SETUP_PROG)
 		return -EINVAL;
+	ret = netvsc_xdp_validate(dev, bpf->prog, extack);
+	if (ret)
+		return ret;
+	ret = netvsc_vf_setxdp(vf_netdev, bpf->prog);
+	if (ret) {
+		netdev_err(dev, "vf_setxdp failed:%d\n", ret);
+		NL_SET_ERR_MSG_MOD(extack, "vf_setxdp failed");
+		if (bpf->prog)
+			return ret;
 	}
+	netvsc_xdp_install(nvdev, bpf->prog);
+	return ret;
 }
 
 static int netvsc_ndoxdp_xmit_fm(struct net_device *ndev,
